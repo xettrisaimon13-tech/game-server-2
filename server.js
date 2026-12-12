@@ -305,13 +305,15 @@ const wss = new WebSocketServer({ server });
 // Mode queues: array of { ws, uid, team_size, character_id, username, player_uid }
 const queues = {
     "MUMMY_VS_HUMAN": [],
-    "ZOMBIE_ECLIPSE": []
+    "ZOMBIE_ECLIPSE": [],
+    "PVP4": []
 };
 
 // Team queues: mode -> array of { teamId, slot, teamSize, members: [same shape as above] }
 const teamQueues = {
     "MUMMY_VS_HUMAN": [],
-    "ZOMBIE_ECLIPSE": []
+    "ZOMBIE_ECLIPSE": [],
+    "PVP4": []
 };
 
 // The team slots a search can ask for. A queue is a separate pool per
@@ -397,6 +399,10 @@ function refreshIdentity(uid, data) {
     };
     for (const team of teams.values()) {
         const member = team.members.find(m => m.uid === uid);
+        if (member) patch(member);
+    }
+    for (const room of customRooms.values()) {
+        const member = room.players.find(m => m.uid === uid) || room.spectators.find(m => m.uid === uid);
         if (member) patch(member);
     }
     for (const mode of Object.keys(queues)) {
@@ -968,6 +974,7 @@ function dropPeer(ws) {
     }
     removeFromAllQueues(ws);
     leaveTeam(ws);
+    leaveCustomRoom(ws);
     // Everyone still waiting sees their pool shrink instead of counting a
     // closed socket toward the required body count.
     broadcastAllPools();
@@ -975,6 +982,13 @@ function dropPeer(ws) {
     if (ws.matchId && matches.has(ws.matchId)) {
         const room = matches.get(ws.matchId);
         const gone = room.entries.find(e => e.ws === ws);
+        // A watcher leaving is not a player leaving: no disconnect is announced
+        // and the round keeps its bodies.
+        if (!gone && (room.watchers || []).some(w => w.ws === ws)) {
+            room.watchers = room.watchers.filter(w => w.ws !== ws);
+            if (room.players.length === 0 && room.watchers.length === 0) matches.delete(ws.matchId);
+            return;
+        }
 
         if (room.game && room.game.phase !== "finished") {
             // Loaded arenas are the only way a match starts, so a player who
@@ -1036,7 +1050,7 @@ function spawnIndexForSeat(mode, sideIndex, seatIndex, slotSize) {
     return base + seatIndex;
 }
 
-function makeRoom(mode, sides) {
+function makeRoom(mode, sides, watchers) {
     // One shared room for the whole opposing set: 1v1 = 2 players, 2v2 = 4,
     // 3v3 = 6, 4v4 = 8. Each side keeps a contiguous block of spawn indexes so
     // teams start on opposite sides of the arena, never stacked.
@@ -1106,6 +1120,7 @@ function makeRoom(mode, sides) {
 
     const room = {
         players: entries.map(e => e.ws),
+        watchers: (watchers || []).filter(w => w.ws && w.ws.readyState === WebSocket.OPEN),
         mode: mode,
         matchId: matchId,
         slotSize: slotSize,
@@ -1113,6 +1128,20 @@ function makeRoom(mode, sides) {
     };
     matches.set(matchId, room);
     console.log(`[MATCH FOUND] ${entries.length} bodies in ${matchId} for ${mode} ${slotSize}v${slotSize} (${sides.map(s => s.teamId || 'solo').join(' vs ')})`);
+
+    const roster = entries.map(e => ({
+        id: mummyIdOf(e),
+        player_uid: e.uid,
+        username: e.username,
+        character_id: e.characterId,
+        bundle_id: bundleOf(e),
+        spawn_index: e.spawnIndex,
+        spawn_id: e.spawnId,
+        side: e.side,
+        team: e.team,
+        team_name: e.teamName,
+        team_id: e.teamId
+    }));
 
     for (const self of entries) {
         const enemy = entries.find(e => e.side !== self.side) || null;
@@ -1128,19 +1157,7 @@ function makeRoom(mode, sides) {
             total_players: entries.length,
             team_size: slotSize,
             team_id: self.teamId,
-            players: entries.map(e => ({
-                id: mummyIdOf(e),
-                player_uid: e.uid,
-                username: e.username,
-                character_id: e.characterId,
-                bundle_id: bundleOf(e),
-                spawn_index: e.spawnIndex,
-                spawn_id: e.spawnId,
-                side: e.side,
-                team: e.team,
-                team_name: e.teamName,
-                team_id: e.teamId
-            })),
+            players: roster,
             // Kept for the arena client, which still labels the first enemy it sees.
             opponent: enemy ? {
                 character_id: enemy.characterId,
@@ -1160,8 +1177,25 @@ function makeRoom(mode, sides) {
         sendJson(self.ws, payload);
     }
 
+    // Watchers ride the same match without a body: the same arena, the same
+    // roster and the same state frames, but no seat, spawn or role.
+    for (const w of room.watchers) {
+        w.ws.matchId = matchId;
+        sendJson(w.ws, {
+            type: "match_found",
+            mode: mode,
+            match_id: matchId,
+            spectator: true,
+            total_players: entries.length,
+            team_size: slotSize,
+            spectator_count: room.watchers.length,
+            players: roster
+        });
+    }
+
     if (mode === MUMMY_MODE) initMummyMatch(room);
     else if (mode === ZOMBIE_MODE) initZombieMatch(room);
+    else if (mode === PVP4_MODE) initPvp4Match(room);
     return true;
 }
 
@@ -1350,6 +1384,240 @@ function broadcastAllPools() {
 // The clients only report proximity; every role, timer tick, knockdown, revive,
 // elimination, point and the final result is decided here so all screens agree.
 const MUMMY_MODE = "MUMMY_VS_HUMAN";
+const PVP4_MODE = "PVP4";
+const PVP4_TEAM_NAMES = ["TEAM TIGER", "TEAM LION"];
+const PVP4_WIN_POINTS = { 1: 20, 2: 30, 4: 50 };
+const PVP4_HP = 400;
+const PVP4_RESPAWN_MS = 3000;
+const PVP4_SHOT_MAX_RANGE = 120;
+const PVP4_SHOT_MIN_INTERVAL_MS = 60;
+const PVP4_WEAPON_DAMAGE = {
+    "res://Weapon/ak47.glb": { body: [45, 55], head: [90, 110] },
+    "res://Weapon/p90_final.glb": { body: [30, 40], head: [60, 80] },
+    "res://Weapon/awm.glb": { body: [360, 360], head: [400, 400] }
+};
+
+function pvp4IdOf(entry) {
+    return entry.uid !== "" && entry.uid !== undefined && entry.uid !== null
+        ? String(entry.uid) : `slot_${entry.spawnIndex}`;
+}
+
+function pvp4WeaponOf(entry) {
+    const path = String(entry.weaponPath || entry.weapon_path || "");
+    return PVP4_WEAPON_DAMAGE[path] ? path : "res://Weapon/ak47.glb";
+}
+
+function pvp4WinPoints(slotSize) {
+    return PVP4_WIN_POINTS[slotSize] || 50;
+}
+
+function pvp4DamageFor(weaponPath, headshot) {
+    const weapon = PVP4_WEAPON_DAMAGE[weaponPath] || PVP4_WEAPON_DAMAGE["res://Weapon/ak47.glb"];
+    const range = headshot ? weapon.head : weapon.body;
+    return range[0] + Math.floor(Math.random() * (range[1] - range[0] + 1));
+}
+
+function initPvp4Match(room) {
+    const sideSize = room.entries.filter(e => e.side === 0).length;
+    room.game = {
+        kind: "pvp4",
+        phase: "waiting",
+        ready: new Set(),
+        sideSize: sideSize,
+        winPoints: pvp4WinPoints(sideSize),
+        sideScore: [0, 0],
+        winnerSide: -1,
+        combat: {},
+        killEvents: [],
+        settled: false
+    };
+    for (const e of room.entries) {
+        room.game.combat[pvp4IdOf(e)] = {
+            hp: PVP4_HP,
+            alive: true,
+            respawnAt: 0,
+            lastAttacker: null,
+            lastShotAt: 0,
+            shots: 0,
+            kills: 0
+        };
+        e.lastStateSent = "";
+    }
+    broadcastPvp4State(room, true);
+}
+
+function pvp4StatePayload(room, self) {
+    const g = room.game;
+    const selfId = pvp4IdOf(self);
+    const selfCombat = g.combat[selfId] || { hp: PVP4_HP, alive: true, respawnAt: 0 };
+    return {
+        type: "match_state",
+        match_id: room.matchId,
+        mode: room.mode,
+        phase: g.phase,
+        side_size: g.sideSize,
+        team_names: PVP4_TEAM_NAMES,
+        side_score: g.sideScore.slice(),
+        win_points: g.winPoints,
+        winner_side: g.winnerSide,
+        hp_max: PVP4_HP,
+        respawn_seconds: 3,
+        ready_count: g.ready.size,
+        required_players: room.entries.length,
+        self_id: selfId,
+        self_hp: selfCombat.hp,
+        self_alive: selfCombat.alive,
+        self_respawn_ms: selfCombat.alive ? 0 : Math.max(0, (selfCombat.respawnAt || 0) - Date.now()),
+        players: room.entries.map(e => {
+            const id = pvp4IdOf(e);
+            const c = g.combat[id] || { hp: PVP4_HP, alive: true, respawnAt: 0, kills: 0, shots: 0 };
+            return {
+                id: id,
+                player_uid: e.uid,
+                username: e.username,
+                character_id: e.characterId,
+                bundle_id: bundleOf(e),
+                weapon_path: pvp4WeaponOf(e),
+                spawn_index: e.spawnIndex,
+                side: e.side,
+                hp: c.hp,
+                alive: c.alive,
+                respawn_ms: c.alive ? 0 : Math.max(0, (c.respawnAt || 0) - Date.now()),
+                kills: c.kills || 0,
+                shots: c.shots || 0
+            };
+        }),
+        kill_events: (g.killEvents || []).map(k => ({
+            killer_id: k.killerId,
+            killer_name: k.killerName,
+            victim_id: k.victimId,
+            victim_name: k.victimName,
+            time: k.time,
+            type: k.type,
+            headshot: !!k.headshot
+        }))
+    };
+}
+
+function broadcastPvp4State(room, force) {
+    if (!room || !room.game || room.game.kind !== "pvp4") return;
+    for (const e of room.entries) {
+        const payload = JSON.stringify(pvp4StatePayload(room, e));
+        if (!force && payload === e.lastStateSent) continue;
+        e.lastStateSent = payload;
+        if (e.ws.readyState === WebSocket.OPEN) e.ws.send(payload);
+    }
+    for (const w of room.watchers || []) {
+        if (w.ws.readyState !== WebSocket.OPEN) continue;
+        const payload = JSON.stringify(pvp4StatePayload(room, { uid: "", spawnIndex: -1, characterId: 0 }));
+        if (!force && payload === w.lastStateSent) continue;
+        w.lastStateSent = payload;
+        w.ws.send(payload);
+    }
+}
+
+function endPvp4Match(room, winningSide) {
+    const g = room.game;
+    if (!g || g.phase === "finished") return;
+    g.phase = "finished";
+    g.settled = true;
+    g.winnerSide = winningSide;
+    console.log(`[PVP4] match over in ${room.matchId}: ${PVP4_TEAM_NAMES[winningSide]} wins ${g.sideScore[0]}-${g.sideScore[1]}`);
+    broadcastPvp4State(room, true);
+    releaseMatchSockets(room);
+    matches.delete(room.matchId);
+}
+
+function tickPvp4Matches() {
+    const now = Date.now();
+    for (const room of matches.values()) {
+        const g = room.game;
+        if (!g || g.kind !== "pvp4" || g.phase !== "playing") continue;
+        let changed = false;
+        for (const id of Object.keys(g.combat)) {
+            const c = g.combat[id];
+            if (!c.alive && c.respawnAt > 0 && now >= c.respawnAt) {
+                c.hp = PVP4_HP;
+                c.alive = true;
+                c.respawnAt = 0;
+                changed = true;
+            }
+        }
+        if (changed) broadcastPvp4State(room, true);
+    }
+}
+
+function handlePvp4Shot(room, shooter, data) {
+    const g = room.game;
+    if (!g || g.phase !== "playing" || g.settled) return;
+    const shooterId = pvp4IdOf(shooter);
+    const shooterState = g.combat[shooterId];
+    if (!shooterState || !shooterState.alive) return;
+    const now = Date.now();
+    if (now - (shooterState.lastShotAt || 0) < PVP4_SHOT_MIN_INTERVAL_MS) return;
+    shooterState.lastShotAt = now;
+    shooterState.shots = (shooterState.shots || 0) + 1;
+
+    const targetId = String(data.target_id || "");
+    const victim = room.entries.find(e => pvp4IdOf(e) === targetId);
+    if (!victim || victim === shooter || victim.side === shooter.side) return;
+    const victimState = g.combat[targetId];
+    if (!victimState || !victimState.alive) return;
+
+    const from = shooter.pos || { x: 0, y: 0, z: 0 };
+    const to = {
+        x: Number(data.hit_x) || 0,
+        y: Number(data.hit_y) || 0,
+        z: Number(data.hit_z) || 0
+    };
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const dz = to.z - from.z;
+    if (Math.sqrt(dx * dx + dy * dy + dz * dz) > PVP4_SHOT_MAX_RANGE) return;
+
+    const headshot = data.headshot === true;
+    const weaponPath = pvp4WeaponOf(shooter);
+    const damage = pvp4DamageFor(weaponPath, headshot);
+    victimState.hp = Math.max(0, victimState.hp - damage);
+    victimState.lastAttacker = shooterId;
+
+    sendJson(shooter.ws, {
+        type: "pvp4_hit_result",
+        match_id: room.matchId,
+        target_id: targetId,
+        target_name: victim.username || "Player",
+        damage: damage,
+        headshot: headshot,
+        killed: victimState.hp <= 0,
+        target_hp: victimState.hp
+    });
+
+    if (victimState.hp > 0) {
+        broadcastPvp4State(room, true);
+        return;
+    }
+
+    victimState.alive = false;
+    victimState.respawnAt = now + PVP4_RESPAWN_MS;
+    shooterState.kills = (shooterState.kills || 0) + 1;
+    g.sideScore[shooter.side] += 1;
+    g.killEvents.push({
+        killerId: shooterId,
+        killerName: shooter.username || "Player",
+        victimId: targetId,
+        victimName: victim.username || "Player",
+        time: now,
+        type: "kill",
+        headshot: headshot
+    });
+    if (g.killEvents.length > 12) g.killEvents = g.killEvents.slice(-12);
+    console.log(`[PVP4] ${shooter.username} eliminated ${victim.username} (${headshot ? "HEADSHOT " : ""}${damage} dmg) score ${g.sideScore[0]}-${g.sideScore[1]} in ${room.matchId}`);
+    if (g.sideScore[shooter.side] >= g.winPoints) {
+        endPvp4Match(room, shooter.side);
+        return;
+    }
+    broadcastPvp4State(room, true);
+}
 // The two teams are the two sides of the arena. Clash Squad rules: every round
 // is worth exactly one point, and the first team to reach the win line takes the
 // match. Because no round can end without a winner, the score can never tie, and
@@ -1383,6 +1651,518 @@ const ZOMBIE_BREAK_MS = (parseInt(process.env.ZOMBIE_BREAK_SECONDS, 10) || 5) * 
 // Mirrors ATTACK_RANGE in zombie_match.gd: the reach a zombie actually swings.
 const ZOMBIE_ATTACK_RANGE = parseFloat(process.env.ZOMBIE_ATTACK_RANGE) || 2.6;
 const ZOMBIE_TEAM_NAMES = ["TEAM TIGER", "TEAM LION"];
+
+// ==========================================
+// 3. CUSTOM ROOMS (Free Fire style room browser)
+// ==========================================
+// A custom room is neither a party nor a match: the host publishes it to the
+// room list, up to 8 players take the eight seats, and watchers sit outside the
+// seats up to the host's spectator limit. The password never leaves this
+// process - the list only says whether one is set.
+const CUSTOM_ROOM_MAX_PLAYERS = 8;
+const CUSTOM_ROOM_MAX_SPECTATORS = 6;
+const CUSTOM_ROOM_NAME_MAX = 20;
+// Numbers only: a lobby password is typed on a phone keypad, so digits are what
+// players actually remember.
+const CUSTOM_ROOM_PASSWORD_RE = /^\d{0,12}$/;
+const CUSTOM_ROOM_CHAT_MAX = 40;
+const CUSTOM_ROOM_CHAT_KEEP = 30;   // history sent with each room_update
+// Phones drop sockets without warning, so a room whose every seat is closed is
+// swept instead of sitting on the browser forever.
+const CUSTOM_ROOM_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+const customRooms = new Map();      // room_id -> room
+let customRoomCounter = 9000;
+
+function cleanRoomName(raw, fallback) {
+    const text = String(raw === undefined || raw === null ? '' : raw)
+        .replace(/[\u0000-\u001f\u007f]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, CUSTOM_ROOM_NAME_MAX);
+    // A room is named after the player who made it until they rename it.
+    return text === '' ? cleanRoomUsername(fallback) : text;
+}
+
+function cleanRoomUsername(raw) {
+    const text = String(raw === undefined || raw === null ? '' : raw)
+        .replace(/[\u0000-\u001f\u007f]/g, ' ')
+        .trim()
+        .slice(0, 20);
+    return text === '' ? 'Player' : text;
+}
+
+function cleanRoomPassword(raw) {
+    const text = String(raw === undefined || raw === null ? '' : raw).trim();
+    return CUSTOM_ROOM_PASSWORD_RE.test(text) ? text : null;
+}
+
+function roomPasswordHash(roomId, password) {
+    return crypto.createHash('sha256').update(roomId + '|' + password).digest('hex');
+}
+
+function roomModeOf(raw) {
+    return raw === ZOMBIE_MODE ? ZOMBIE_MODE : MUMMY_MODE;
+}
+
+function clampNumber(raw, lo, hi, fallback) {
+    const n = parseFloat(raw);
+    if (isNaN(n)) return fallback;
+    return Math.min(hi, Math.max(lo, n));
+}
+
+function clampWhole(raw, lo, hi, fallback) {
+    const n = parseInt(raw, 10);
+    if (isNaN(n)) return fallback;
+    return Math.min(hi, Math.max(lo, n));
+}
+
+function roomOf(ws) {
+    return ws.customRoomId && customRooms.has(ws.customRoomId)
+        ? customRooms.get(ws.customRoomId)
+        : null;
+}
+
+function roomSeatOf(room, ws) {
+    return room.players.find(p => p.ws === ws) || null;
+}
+
+function roomSpectatorOf(room, ws) {
+    return room.spectators.find(p => p.ws === ws) || null;
+}
+
+// Seats fill one per team in turn, so the first two players already sit on
+// opposite sides and the room can start without anyone moving seats.
+function firstFreeRoomSlot(room) {
+    const taken = new Set(room.players.map(p => p.slot));
+    const half = CUSTOM_ROOM_MAX_PLAYERS / 2;
+    for (let i = 0; i < half; i++) {
+        for (const slot of [i, i + half]) {
+            if (!taken.has(slot)) return slot;
+        }
+    }
+    return -1;
+}
+
+function roomMemberInfo(member) {
+    return {
+        player_uid: member.uid,
+        username: member.username,
+        character_id: member.characterId,
+        bundle_id: bundleOf(member)
+    };
+}
+
+function customRoomPayload(room, selfWs) {
+    let you = { player_uid: '', role: 'none', slot: -1 };
+    if (selfWs) {
+        const seat = roomSeatOf(room, selfWs);
+        const watcher = roomSpectatorOf(room, selfWs);
+        if (seat) you = { player_uid: seat.uid, role: seat.uid === room.hostUid ? 'host' : 'player', slot: seat.slot };
+        else if (watcher) you = { player_uid: watcher.uid, role: 'spectator', slot: -1 };
+    }
+    const host = room.players.find(p => p.uid === room.hostUid) || room.players[0] || null;
+    return {
+        type: "room_update",
+        room: {
+            room_id: room.id,
+            name: room.name,
+            host_uid: room.hostUid,
+            host_name: host ? host.username : 'Player',
+            mode: room.mode,
+            max_players: CUSTOM_ROOM_MAX_PLAYERS,
+            player_count: room.players.length,
+            spectator_count: room.spectators.length,
+            has_password: room.passwordHash !== '',
+            settings: {
+                jump: room.settings.jump,
+                player_speed: room.settings.player_speed,
+                mummy_speed: room.settings.mummy_speed,
+                spectator_max: room.settings.spectator_max,
+                voice_chat: room.settings.voice_chat
+            },
+            players: room.players
+                .slice()
+                .sort((a, b) => a.slot - b.slot)
+                .map(p => Object.assign({ slot: p.slot, host: p.uid === room.hostUid }, roomMemberInfo(p))),
+            spectators: room.spectators.map(s => roomMemberInfo(s)),
+            chat: room.chat.slice(-CUSTOM_ROOM_CHAT_KEEP)
+        },
+        you: you
+    };
+}
+
+function roomListEntry(room) {
+    const host = room.players.find(p => p.uid === room.hostUid) || room.players[0] || null;
+    return {
+        room_id: room.id,
+        name: room.name,
+        host_name: host ? host.username : 'Player',
+        mode: room.mode,
+        player_count: room.players.length,
+        max_players: CUSTOM_ROOM_MAX_PLAYERS,
+        spectator_count: room.spectators.length,
+        spectator_max: room.settings.spectator_max,
+        has_password: room.passwordHash !== '',
+        full: room.players.length >= CUSTOM_ROOM_MAX_PLAYERS
+    };
+}
+
+function customRoomListPayload() {
+    return {
+        type: "room_list",
+        rooms: Array.from(customRooms.values())
+            .sort((a, b) => b.createdAt - a.createdAt)
+            .map(roomListEntry)
+    };
+}
+
+function broadcastCustomRoomList() {
+    const payload = JSON.stringify(customRoomListPayload());
+    for (const client of wss.clients) {
+        if (client.readyState === WebSocket.OPEN) client.send(payload);
+    }
+}
+
+function sendCustomRoom(room, ws) {
+    sendJson(ws, customRoomPayload(room, ws));
+}
+
+function broadcastCustomRoom(room) {
+    for (const member of room.players.concat(room.spectators)) {
+        sendJson(member.ws, customRoomPayload(room, member.ws));
+    }
+    broadcastCustomRoomList();
+}
+
+function closeCustomRoom(room, reason, exceptWs) {
+    customRooms.delete(room.id);
+    for (const member of room.players.concat(room.spectators)) {
+        if (member.ws.customRoomId === room.id) member.ws.customRoomId = null;
+        if (member.ws !== exceptWs) sendJson(member.ws, { type: "room_closed", room_id: room.id, reason: reason });
+    }
+    broadcastCustomRoomList();
+    console.log(`[ROOM] ${room.id} closed (${reason})`);
+}
+
+function createCustomRoom(ws, uid, data) {
+    // One live room per socket: rejoining the browser while already seated must
+    // not leave a ghost room behind.
+    if (roomOf(ws)) {
+        sendJson(ws, { type: "room_error", reason: "Leave your current room first." });
+        return null;
+    }
+    const password = cleanRoomPassword(data.password);
+    if (password === null) {
+        sendJson(ws, { type: "room_error", reason: "Password must be numbers only (max 12)." });
+        return null;
+    }
+    const id = "room_" + (customRoomCounter++);
+    const room = {
+        id: id,
+        name: cleanRoomName(data.room_name, data.username),
+        hostUid: uid,
+        passwordHash: password === '' ? '' : roomPasswordHash(id, password),
+        mode: roomModeOf(data.mode),
+        settings: {
+            jump: data.jump === undefined ? true : !!data.jump,
+            player_speed: clampNumber(data.player_speed, 0.7, 1.6, 1.0),
+            mummy_speed: clampWhole(data.mummy_speed, 1, 5, 2),
+            spectator_max: clampWhole(data.spectator_max, 0, CUSTOM_ROOM_MAX_SPECTATORS, CUSTOM_ROOM_MAX_SPECTATORS),
+            voice_chat: data.voice_chat === undefined ? true : !!data.voice_chat
+        },
+        players: [],
+        spectators: [],
+        chat: [],
+        createdAt: Date.now(),
+        lastActivity: Date.now()
+    };
+    room.players.push({
+        ws: ws,
+        uid: uid,
+        username: cleanRoomUsername(data.username),
+        characterId: parseInt(data.character_id, 10) || 1,
+        bundleId: bundleIdOf(data),
+        slot: 0
+    });
+    ws.customRoomId = id;
+    customRooms.set(id, room);
+    console.log(`[ROOM] ${uid} created ${id} "${room.name}" (${room.mode})`);
+    sendJson(ws, { type: "room_joined", room_id: id });
+    broadcastCustomRoom(room);
+    return room;
+}
+
+function joinCustomRoom(ws, uid, data) {
+    const room = customRooms.get(String(data.room_id || ''));
+    if (!room) {
+        sendJson(ws, { type: "room_join_failed", room_id: String(data.room_id || ''), reason: "That room no longer exists." });
+        return;
+    }
+    if (roomOf(ws) === room) {
+        // A watcher who taps a free seat steps up into it instead of being
+        // told they are already in the room.
+        const watcher = roomSpectatorOf(room, ws);
+        if (watcher && data.as_spectator === false) {
+            const free = firstFreeRoomSlot(room);
+            if (free < 0) {
+                sendJson(ws, { type: "room_join_failed", room_id: room.id, reason: "That room is full.", full: true });
+                return;
+            }
+            room.spectators = room.spectators.filter(s => s !== watcher);
+            room.players.push({
+                ws: ws,
+                uid: watcher.uid,
+                username: watcher.username,
+                characterId: watcher.characterId,
+                bundleId: watcher.bundleId,
+                slot: free
+            });
+            room.lastActivity = Date.now();
+            console.log(`[ROOM] ${watcher.uid} took seat ${free} in ${room.id}`);
+            sendJson(ws, { type: "room_joined", room_id: room.id, as_spectator: false });
+            broadcastCustomRoom(room);
+            return;
+        }
+        sendCustomRoom(room, ws);
+        return;
+    }
+    if (roomOf(ws)) {
+        sendJson(ws, { type: "room_join_failed", room_id: room.id, reason: "Leave your current room first." });
+        return;
+    }
+    const password = String(data.password === undefined || data.password === null ? '' : data.password);
+    if (room.passwordHash !== '' && roomPasswordHash(room.id, password) !== room.passwordHash) {
+        sendJson(ws, { type: "room_password_required", room_id: room.id, wrong: password !== '' });
+        return;
+    }
+    const asSpectator = !!data.as_spectator;
+    const slot = firstFreeRoomSlot(room);
+    if (!asSpectator && slot < 0) {
+        sendJson(ws, { type: "room_join_failed", room_id: room.id, reason: "That room is full.", full: true });
+        return;
+    }
+    if (asSpectator && room.spectators.length >= room.settings.spectator_max) {
+        sendJson(ws, { type: "room_join_failed", room_id: room.id, reason: "The spectator box is full." });
+        return;
+    }
+    const member = {
+        ws: ws,
+        uid: uid,
+        username: cleanRoomUsername(data.username),
+        characterId: parseInt(data.character_id, 10) || 1,
+        bundleId: bundleIdOf(data)
+    };
+    if (asSpectator) room.spectators.push(member);
+    else room.players.push(Object.assign({ slot: slot }, member));
+    ws.customRoomId = room.id;
+    room.lastActivity = Date.now();
+    console.log(`[ROOM] ${uid} joined ${room.id} as ${asSpectator ? 'spectator' : 'player ' + slot}`);
+    sendJson(ws, { type: "room_joined", room_id: room.id, as_spectator: asSpectator });
+    broadcastCustomRoom(room);
+}
+
+function leaveCustomRoom(ws) {
+    const room = roomOf(ws);
+    if (!room) return;
+    const wasHost = room.hostUid === ws.playerUid;
+    room.players = room.players.filter(p => p.ws !== ws);
+    room.spectators = room.spectators.filter(s => s.ws !== ws);
+    ws.customRoomId = null;
+    // The host is the room: closing it releases every seat and every spectator.
+    if (wasHost || room.players.length === 0) {
+        closeCustomRoom(room, wasHost ? "The host closed the room." : "Room closed.", ws);
+        sendJson(ws, { type: "room_closed", room_id: room.id, reason: wasHost ? "Room closed." : "You left the room." });
+        return;
+    }
+    sendJson(ws, { type: "room_closed", room_id: room.id, reason: "You left the room." });
+    broadcastCustomRoom(room);
+}
+
+function updateCustomRoomSettings(ws, data) {
+    const room = roomOf(ws);
+    if (!room) {
+        sendJson(ws, { type: "room_error", reason: "You are not in a room." });
+        return;
+    }
+    if (room.hostUid !== ws.playerUid) {
+        sendJson(ws, { type: "room_error", reason: "Only the creator can change the room." });
+        return;
+    }
+    if (data.password !== undefined && data.password !== null && String(data.password) !== "") {
+        const password = cleanRoomPassword(data.password);
+        if (password === null) {
+            sendJson(ws, { type: "room_error", reason: "Password must be numbers only (max 12)." });
+            return;
+        }
+        room.passwordHash = roomPasswordHash(room.id, password);
+    } else if (data.clear_password) {
+        room.passwordHash = '';
+    }
+    // The room carries the host's name by default, but the host can rename it
+    // whenever the lobby has moved on.
+    if (data.room_name !== undefined && data.room_name !== null) {
+        room.name = cleanRoomName(data.room_name, room.name);
+    }
+    const nextSpectatorMax = clampWhole(data.spectator_max, 0, CUSTOM_ROOM_MAX_SPECTATORS, room.settings.spectator_max);
+    if (room.spectators.length > nextSpectatorMax) {
+        sendJson(ws, { type: "room_error", reason: "Remove spectators before lowering that limit." });
+        return;
+    }
+    if (data.mode !== undefined) room.mode = roomModeOf(data.mode);
+    if (data.jump !== undefined) room.settings.jump = !!data.jump;
+    if (data.voice_chat !== undefined) room.settings.voice_chat = !!data.voice_chat;
+    room.settings.player_speed = clampNumber(data.player_speed, 0.7, 1.6, room.settings.player_speed);
+    room.settings.mummy_speed = clampWhole(data.mummy_speed, 1, 5, room.settings.mummy_speed);
+    room.settings.spectator_max = nextSpectatorMax;
+    room.lastActivity = Date.now();
+    broadcastCustomRoom(room);
+}
+
+function kickFromCustomRoom(ws, targetUid) {
+    const room = roomOf(ws);
+    if (!room) return;
+    if (room.hostUid !== ws.playerUid) {
+        sendJson(ws, { type: "room_error", reason: "Only the creator can remove players." });
+        return;
+    }
+    const key = uidKey(targetUid);
+    if (!key || key === room.hostUid) return;
+    const member = room.players.find(p => p.uid === key) || room.spectators.find(p => p.uid === key);
+    if (!member) return;
+    room.players = room.players.filter(p => p !== member);
+    room.spectators = room.spectators.filter(p => p !== member);
+    if (member.ws.customRoomId === room.id) member.ws.customRoomId = null;
+    sendJson(member.ws, { type: "room_closed", room_id: room.id, reason: "The host removed you from the room." });
+    room.lastActivity = Date.now();
+    broadcastCustomRoom(room);
+}
+
+// The host turns the room into a live match: every seated player enters as a
+// body on their team, and everybody in the spectator box follows along without
+// one. Teams must be even and non-empty, because a match has two equal sides.
+function startCustomRoom(ws) {
+    const room = roomOf(ws);
+    if (!room) {
+        sendJson(ws, { type: "room_error", reason: "You are not in a room." });
+        return;
+    }
+    if (room.hostUid !== ws.playerUid) {
+        sendJson(ws, { type: "room_error", reason: "Only the creator can start the match." });
+        return;
+    }
+    if (room.mode !== MUMMY_MODE) {
+        sendJson(ws, { type: "room_error", reason: "START is for Mummy vs Human rooms." });
+        return;
+    }
+    // Seats alternate between the two teams, so a sorted roster splits cleanly
+    // into the two halves the room's own TEAM 1 / TEAM 2 panels show.
+    const seated = room.players.slice().sort((a, b) => a.slot - b.slot);
+    if (seated.length < 2) {
+        sendJson(ws, { type: "room_error", reason: "At least 2 players are needed to start." });
+        return;
+    }
+    if (seated.length % 2 !== 0) {
+        sendJson(ws, { type: "room_error", reason: "Both teams need the same number of players." });
+        return;
+    }
+    const size = seated.length / 2;
+    const members = seated.map(p => ({
+        ws: p.ws,
+        playerUid: p.uid,
+        username: p.username,
+        characterId: p.characterId,
+        bundleId: p.bundleId
+    }));
+    const sides = [
+        { teamId: "", members: members.slice(0, size) },
+        { teamId: "", members: members.slice(size) }
+    ];
+    const watchers = room.spectators.map(s => ({ ws: s.ws, uid: s.uid, username: s.username }));
+    if (!makeRoom(room.mode, sides, watchers)) {
+        sendJson(ws, { type: "room_error", reason: "The match could not start." });
+        return;
+    }
+    console.log(`[ROOM] ${room.id} started ${size}v${size} (${watchers.length} watching)`);
+    closeCustomRoom(room, "The match has started.");
+}
+
+function handleCustomRoom(ws, type, data) {
+    const uid = bindUid(ws, data);
+    if (uid) refreshIdentity(uid, data);
+    switch (type) {
+        case 'room_list_get':
+            sendJson(ws, customRoomListPayload());
+            break;
+        case 'room_create':
+            if (!uid) { sendJson(ws, { type: "room_error", reason: "Profile is still syncing." }); break; }
+            createCustomRoom(ws, uid, data);
+            break;
+        case 'room_join':
+            if (!uid) { sendJson(ws, { type: "room_join_failed", reason: "Profile is still syncing." }); break; }
+            joinCustomRoom(ws, uid, data);
+            break;
+        case 'room_leave':
+            leaveCustomRoom(ws);
+            break;
+        case 'room_settings':
+            updateCustomRoomSettings(ws, data);
+            break;
+        case 'room_kick':
+            kickFromCustomRoom(ws, data.target_uid);
+            break;
+        case 'room_start':
+            startCustomRoom(ws);
+            break;
+        case 'room_chat': {
+            const room = roomOf(ws);
+            if (!room) break;
+            const sender = roomSeatOf(room, ws) || roomSpectatorOf(room, ws);
+            if (!sender) break;
+            const message = cleanTeamChatMessage(data.message);
+            if (!message) break;
+            const now = Date.now();
+            // One line per 400 ms: a held Send button must not flush the history.
+            if (now - (ws.lastRoomChatAt || 0) < 400) break;
+            ws.lastRoomChatAt = now;
+            room.chat.push({ player_uid: sender.uid, username: sender.username, message: message });
+            if (room.chat.length > CUSTOM_ROOM_CHAT_MAX) {
+                room.chat.splice(0, room.chat.length - CUSTOM_ROOM_CHAT_MAX);
+            }
+            room.lastActivity = now;
+            const payload = {
+                type: 'room_chat',
+                room_id: room.id,
+                player_uid: sender.uid,
+                username: sender.username,
+                message: message
+            };
+            // Room chat stays inside the room: seats and spectator box only.
+            for (const member of room.players.concat(room.spectators)) sendJson(member.ws, payload);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+function sweepCustomRooms() {
+    let changed = false;
+    for (const room of Array.from(customRooms.values())) {
+        const live = room.players.concat(room.spectators)
+            .filter(m => m.ws && m.ws.readyState === WebSocket.OPEN);
+        if (live.length === 0 || Date.now() - room.createdAt > CUSTOM_ROOM_MAX_AGE_MS) {
+            closeCustomRoom(room, "Room closed.");
+            continue;
+        }
+        if (live.length !== room.players.length + room.spectators.length) {
+            room.players = room.players.filter(m => m.ws && m.ws.readyState === WebSocket.OPEN);
+            room.spectators = room.spectators.filter(m => m.ws && m.ws.readyState === WebSocket.OPEN);
+            changed = true;
+        }
+    }
+    if (changed) broadcastCustomRoomList();
+}
+
 
 // ---- Human side ability: Holographic Clones ----
 // Which character owns which ability is decided here, not in the client's CATALOG,
@@ -2070,6 +2850,7 @@ function forfeitGone(room) {
     for (const e of room.entries) {
         if (!e.gone) continue;
         if (room.game.kind === "zombie") endZombieMatch(room, 1 - e.side);
+        else if (room.game.kind === "pvp4") endPvp4Match(room, 1 - e.side);
         else endMummyMatch(room, 1 - e.side);
         return;
     }
@@ -2097,7 +2878,7 @@ function endMummyMatch(room, winningSide) {
     broadcastMummyState(room, true);
     // The result has been delivered, so nobody stays parked in a dead room:
     // these sockets are free to queue again.
-    for (const e of room.entries) e.ws.matchId = null;
+    releaseMatchSockets(room);
     matches.delete(room.matchId);
 }
 
@@ -2333,13 +3114,34 @@ function broadcastMummyState(room, force) {
         e.lastStateSent = payload;
         if (e.ws.readyState === WebSocket.OPEN) e.ws.send(payload);
     }
+    // A watcher has no row of its own, so it gets the room payload with an empty
+    // identity: every body, every score, nothing to act on.
+    for (const w of room.watchers || []) {
+        if (w.ws.readyState !== WebSocket.OPEN) continue;
+        const payload = JSON.stringify(mummyStatePayload(room, { uid: "", spawnIndex: -1, characterId: 0 }));
+        if (!force && payload === w.lastStateSent) continue;
+        w.lastStateSent = payload;
+        w.ws.send(payload);
+    }
+}
+
+// Everyone the match relays to: the eight bodies and anybody watching them.
+function matchSockets(room) {
+    return room.players.concat((room.watchers || []).map(w => w.ws));
+}
+
+// A finished or cancelled match frees every socket that was parked in it, seats
+// and spectator box alike, so each one can queue or join a room again.
+function releaseMatchSockets(room) {
+    for (const e of room.entries) e.ws.matchId = null;
+    for (const w of room.watchers || []) w.ws.matchId = null;
 }
 
 function tickMummyMatches() {
     const now = Date.now();
     for (const room of matches.values()) {
         const g = room.game;
-        if (!g || g.kind === "zombie") continue;
+        if (!g || g.kind === "zombie" || g.kind === "pvp4") continue;
 
         // Holograms are on the server's clock, so their 10 seconds end on every
         // phone at the same tick even if a hit report went astray.
@@ -2372,8 +3174,13 @@ function tickMummyMatches() {
 // A match that never got everyone into the arena must not sit in the lobby
 // forever with the rest of the party staring at a countdown.
 function cancelMummyWaiting(room) {
+    cancelWaitingRoom(room);
+}
+
+function cancelWaitingRoom(room) {
     for (const e of room.entries) sendJson(e.ws, { type: "match_cancelled" });
-    for (const e of room.entries) e.ws.matchId = null;
+    for (const w of room.watchers || []) sendJson(w.ws, { type: "match_cancelled" });
+    releaseMatchSockets(room);
     matches.delete(room.matchId);
 }
 
@@ -2480,7 +3287,7 @@ function finishZombieMatch(room) {
     broadcastZombieState(room, true);
     // The result has been delivered, so nobody stays parked in a dead room:
     // these sockets are free to queue again.
-    for (const e of room.entries) e.ws.matchId = null;
+    releaseMatchSockets(room);
     matches.delete(room.matchId);
 }
 
@@ -2494,7 +3301,7 @@ function endZombieMatch(room, winnerSide) {
     g.roundOutcome = "forfeit";
     console.log(`[ZOMBIE] match over in ${room.matchId}: forfeit to side ${winnerSide}`);
     broadcastZombieState(room, true);
-    for (const e of room.entries) e.ws.matchId = null;
+    releaseMatchSockets(room);
     matches.delete(room.matchId);
 }
 
@@ -2578,8 +3385,8 @@ function broadcastAttackAnim(room, attackerId) {
     const swing = (g.swingSeq[attackerId] = (g.swingSeq[attackerId] || 0) + 1);
     const clip = swing % 2 === 1 ? "Sword_Attack" : "Fighting_Left_Jab";
     g.lastSwingAt[attackerId] = Date.now();
-    for (const e of room.entries) {
-        sendJson(e.ws, {
+    for (const otherWs of matchSockets(room)) {
+        sendJson(otherWs, {
             type: "attack_anim",
             match_id: room.matchId,
             player_id: attackerId,
@@ -2705,8 +3512,8 @@ function performZombieSwing(room, attacker) {
     const swing = (g.swingSeq[attackerId] = (g.swingSeq[attackerId] || 0) + 1);
     const clip = swing % 2 === 1 ? "Sword_Attack" : "Fighting_Left_Jab";
     g.lastSwingAt[attackerId] = Date.now();
-    for (const e of room.entries) {
-        sendJson(e.ws, {
+    for (const otherWs of matchSockets(room)) {
+        sendJson(otherWs, {
             type: "attack_anim",
             match_id: room.matchId,
             player_id: attackerId,
@@ -3093,6 +3900,18 @@ function handleClientMessage(ws, data) {
             break;
         }
 
+        case 'room_list_get':
+        case 'room_create':
+        case 'room_join':
+        case 'room_leave':
+        case 'room_settings':
+        case 'room_kick':
+        case 'room_start':
+        case 'room_chat': {
+            handleCustomRoom(ws, type, data);
+            break;
+        }
+
         case 'quick_match': {
             const uid = bindUid(ws, data);
             // A socket already inside a live Mummy match is not a free body: letting
@@ -3174,9 +3993,9 @@ function handleClientMessage(ws, data) {
             if (g.roles[casterId] !== "mummy") break;
             if (!mummyAlive(room, casterId)) break;
             // Broadcast scan to all clients so humans see "Mummy detected your location"
-            for (const e of room.entries) {
-                if (e.ws.readyState === WebSocket.OPEN) {
-                    e.ws.send(JSON.stringify({
+            for (const otherWs of matchSockets(room)) {
+                if (otherWs.readyState === WebSocket.OPEN) {
+                    otherWs.send(JSON.stringify({
                         type: "mummy_scan",
                         match_id: room.matchId,
                         scanner_id: casterId,
@@ -3204,6 +4023,23 @@ function handleClientMessage(ws, data) {
             removeFromAllQueues(ws);
             broadcastAllPools();
             ws.send(JSON.stringify({ type: "match_cancelled" }));
+            break;
+        }
+
+        case 'pvp4_shot': {
+            const room = ws.matchId && matches.get(ws.matchId);
+            if (!room || !room.game || room.game.kind !== "pvp4") break;
+            const shooter = room.entries.find(e => e.ws === ws);
+            if (shooter) handlePvp4Shot(room, shooter, data);
+            break;
+        }
+
+        case 'pvp4_weapon': {
+            const room = ws.matchId && matches.get(ws.matchId);
+            if (!room || !room.game || room.game.kind !== "pvp4") break;
+            const entry = room.entries.find(e => e.ws === ws);
+            if (entry) entry.weaponPath = String(data.weapon_path || "");
+            broadcastPvp4State(room, true);
             break;
         }
 
@@ -3247,7 +4083,7 @@ function handleClientMessage(ws, data) {
                 frame.z = resolved.z;
             }
             const txt = JSON.stringify(frame);
-            for (const otherWs of room.players) {
+            for (const otherWs of matchSockets(room)) {
                 if (otherWs !== ws && otherWs.readyState === WebSocket.OPEN) {
                     otherWs.send(txt);
                 }
@@ -3262,7 +4098,7 @@ function handleClientMessage(ws, data) {
         case 'match_rejoin': {
             const uid = bindUid(ws, data);
             const room = data.match_id ? matches.get(String(data.match_id)) : null;
-            if (!room || !room.game || room.game.phase === "finished") {
+            if (!room || !room.game || (room.game.phase === "finished" && room.game.kind !== "pvp4")) {
                 sendJson(ws, { type: "match_cancelled", reason: "no_match" });
                 break;
             }
@@ -3280,6 +4116,7 @@ function handleClientMessage(ws, data) {
             armGraceTimer(room);
             console.log(`[REJOIN] ${uid} back in ${room.matchId} (${room.game.kind})`);
             if (room.game.kind === "zombie") broadcastZombieState(room, true);
+            else if (room.game.kind === "pvp4") broadcastPvp4State(room, true);
             else broadcastMummyState(room, true);
             break;
         }
@@ -3295,6 +4132,7 @@ function handleClientMessage(ws, data) {
             const g = room.game;
             if (g.phase !== "waiting") {
                 if (g.kind === "zombie") broadcastZombieState(room, true);
+                else if (g.kind === "pvp4") broadcastPvp4State(room, true);
                 else broadcastMummyState(room, true);
                 break;
             }
@@ -3304,6 +4142,15 @@ function handleClientMessage(ws, data) {
                 console.log(`[ZOMBIE] ${mummyIdOf(self)} ready in ${room.matchId} (${g.ready.size}/${room.entries.length})`);
                 if (g.ready.size >= room.entries.length) beginZombieRound(room, 1);
                 else broadcastZombieState(room, true);
+            } else if (g.kind === "pvp4") {
+                console.log(`[PVP4] ${mummyIdOf(self)} ready in ${room.matchId} (${g.ready.size}/${room.entries.length})`);
+                if (g.ready.size >= room.entries.length) {
+                    g.phase = "playing";
+                    g.settled = false;
+                    broadcastPvp4State(room, true);
+                } else {
+                    broadcastPvp4State(room, true);
+                }
             } else {
                 console.log(`[MUMMY] ${mummyIdOf(self)} ready in ${room.matchId} (${g.ready.size}/${room.entries.length})`);
                 if (g.ready.size >= room.entries.length) beginMummyRound(room, 1);
@@ -3539,6 +4386,10 @@ function handleClientMessage(ws, data) {
 
 const mummyTick = setInterval(tickMummyMatches, 250);
 const zombieTick = setInterval(tickZombieMatches, 250);
+const pvp4Tick = setInterval(tickPvp4Matches, 250);
+// A host that kills the app never sends room_leave, so the sweep is what
+// actually removes the room from everyone else's list.
+const roomSweep = setInterval(sweepCustomRooms, 60000);
 
 const interval = setInterval(() => {
     wss.clients.forEach((ws) => {
@@ -3554,6 +4405,8 @@ wss.on('close', () => {
     clearInterval(interval);
     clearInterval(mummyTick);
     clearInterval(zombieTick);
+    clearInterval(pvp4Tick);
+    clearInterval(roomSweep);
 });
 
 server.listen(PORT, () => {
