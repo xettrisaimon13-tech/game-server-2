@@ -1103,6 +1103,7 @@ function makeRoom(mode, sides, watchers) {
                 username: (live && live.username) || m.username || "Player",
                 characterId: (live && live.characterId) || m.characterId || 1,
                 bundleId: live && live.bundleId !== undefined ? live.bundleId : bundleOf(m),
+                weaponPath: m.weaponPath || m.weapon_path || "",
                 teamId: group.teamId || "",
                 side: sideIndex,
                 team: sideIndex === 0 ? "A" : "B",
@@ -1322,6 +1323,7 @@ function queueTeam(mode, team, requestedSlot) {
             requestedSlot: requestedSlot,
             characterId: m.characterId,
             bundleId: bundleOf(m),
+            weaponPath: m.weaponPath || (m.ws && m.ws.weaponPath) || "",
             username: m.username,
             playerUid: m.uid,
             teamId: team.id,
@@ -1391,11 +1393,25 @@ const PVP4_HP = 400;
 const PVP4_RESPAWN_MS = 3000;
 const PVP4_SHOT_MAX_RANGE = 120;
 const PVP4_SHOT_MIN_INTERVAL_MS = 60;
+const PVP4_ZONE_LEG_MAX = 1.0;
+const PVP4_ZONE_HEAD_MIN = 1.85;
+const PVP4_ZONE_HEADSHOT_MIN = 1.95;
 const PVP4_WEAPON_DAMAGE = {
-    "res://Weapon/ak47.glb": { body: [45, 55], head: [90, 110] },
-    "res://Weapon/p90_final.glb": { body: [30, 40], head: [60, 80] },
-    "res://Weapon/awm.glb": { body: [360, 360], head: [400, 400] }
+    // AK47 is zone-based in PvP4: head 395, body 50-55, legs 35-40.
+    "res://Weapon/ak47.glb": { head: [395, 395], body: [50, 55], leg: [35, 40] },
+    "res://Weapon/p90_final.glb": { body: [30, 40], head: [60, 80], leg: [30, 40] },
+    "res://Weapon/awm.glb": { body: [360, 360], head: [400, 400], leg: [360, 360] }
 };
+// Every gun a PvP4 client may legitimately hold (client WEAPON_PATHS).
+// Anything outside this set is cosmetic-forged and normalized to AK47.
+const PVP4_KNOWN_WEAPONS = new Set([
+    "res://Weapon/ak47.glb", "res://Weapon/p90_final.glb", "res://Weapon/awm.glb",
+    "res://Weapon/ump.45.glb", "res://Weapon/shotgun-_benelli_m90_xm1014.glb",
+    "res://Weapon/scar_heavy_mk17.glb", "res://Weapon/svd_dragunov.glb",
+    "res://Weapon/sks.glb", "res://Weapon/mp40.glb", "res://Weapon/mp5.glb",
+    "res://Weapon/low-poly_ots-14_groza_1.glb",
+    "res://Weapon/high-poly_clean_topology_m1887_shotgun.glb", "res://Weapon/bizon.glb"
+]);
 
 function pvp4IdOf(entry) {
     return entry.uid !== "" && entry.uid !== undefined && entry.uid !== null
@@ -1404,16 +1420,33 @@ function pvp4IdOf(entry) {
 
 function pvp4WeaponOf(entry) {
     const path = String(entry.weaponPath || entry.weapon_path || "");
-    return PVP4_WEAPON_DAMAGE[path] ? path : "res://Weapon/ak47.glb";
+    // Any known gun is carried/shown; only the three store guns have
+    // PvP4 damage rows, everything else falls back to AK47 damage.
+    return PVP4_KNOWN_WEAPONS.has(path) ? path : "res://Weapon/ak47.glb";
 }
 
 function pvp4WinPoints(slotSize) {
     return PVP4_WIN_POINTS[slotSize] || 50;
 }
 
-function pvp4DamageFor(weaponPath, headshot) {
+function pvp4ZoneFor(victimPos, hitY, headshotFlag) {
+    // The victim's latest relayed feet position is the server's frame of
+    // reference. AK47 headshots require the stricter 2.25 m line; other
+    // weapons keep the plain head band. Anything unusable is a body hit.
+    const vy = victimPos && victimPos.y !== undefined && victimPos.y !== null
+        && Number.isFinite(Number(victimPos.y)) ? Number(victimPos.y) : null;
+    if (vy === null || !Number.isFinite(Number(hitY))) return "body";
+    const rel = Number(hitY) - vy;
+    if (rel >= PVP4_ZONE_HEADSHOT_MIN) return "head";
+    if (rel >= PVP4_ZONE_HEAD_MIN) return headshotFlag === true ? "head" : "body";
+    if (rel < PVP4_ZONE_LEG_MAX) return "leg";
+    return "body";
+}
+
+function pvp4DamageFor(weaponPath, zone) {
     const weapon = PVP4_WEAPON_DAMAGE[weaponPath] || PVP4_WEAPON_DAMAGE["res://Weapon/ak47.glb"];
-    const range = headshot ? weapon.head : weapon.body;
+    const key = zone === "head" || zone === "leg" ? zone : "body";
+    const range = weapon[key] || weapon.body;
     return range[0] + Math.floor(Math.random() * (range[1] - range[0] + 1));
 }
 
@@ -1438,6 +1471,7 @@ function initPvp4Match(room) {
             respawnAt: 0,
             lastAttacker: null,
             lastShotAt: 0,
+            lastShotIds: [],
             shots: 0,
             kills: 0
         };
@@ -1555,8 +1589,22 @@ function handlePvp4Shot(room, shooter, data) {
     if (!shooterState || !shooterState.alive) return;
     const now = Date.now();
     if (now - (shooterState.lastShotAt || 0) < PVP4_SHOT_MIN_INTERVAL_MS) return;
+
+    // One physical bullet = one damage registration. A repeated shot_id
+    // (retry, duplicate packet, double emission) is dropped before any
+    // state changes; the 60 ms floor above only throttles spam, it is
+    // not a substitute for per-shot identity.
+    const shotId = String(data.shot_id || "");
+    if (!Array.isArray(shooterState.lastShotIds)) shooterState.lastShotIds = [];
+    if (shotId !== "" && shooterState.lastShotIds.includes(shotId)) return;
     shooterState.lastShotAt = now;
     shooterState.shots = (shooterState.shots || 0) + 1;
+    if (shotId !== "") {
+        shooterState.lastShotIds.push(shotId);
+        if (shooterState.lastShotIds.length > 256) {
+            shooterState.lastShotIds = shooterState.lastShotIds.slice(-256);
+        }
+    }
 
     const targetId = String(data.target_id || "");
     const victim = room.entries.find(e => pvp4IdOf(e) === targetId);
@@ -1564,30 +1612,45 @@ function handlePvp4Shot(room, shooter, data) {
     const victimState = g.combat[targetId];
     if (!victimState || !victimState.alive) return;
 
-    const from = shooter.pos || { x: 0, y: 0, z: 0 };
-    const to = {
-        x: Number(data.hit_x) || 0,
-        y: Number(data.hit_y) || 0,
-        z: Number(data.hit_z) || 0
-    };
-    const dx = to.x - from.x;
-    const dy = to.y - from.y;
-    const dz = to.z - from.z;
+    const hitX = Number(data.hit_x);
+    const hitY = Number(data.hit_y);
+    const hitZ = Number(data.hit_z);
+    if (!Number.isFinite(hitX) || !Number.isFinite(hitY) || !Number.isFinite(hitZ)) return;
+    const to = { x: hitX, y: hitY, z: hitZ };
+    const from = shooter.pos && Number.isFinite(Number(shooter.pos.x)) && Number.isFinite(Number(shooter.pos.z))
+        ? shooter.pos : to;
+    const dx = to.x - Number(from.x || 0);
+    const dy = to.y - Number(from.y || 0);
+    const dz = to.z - Number(from.z || 0);
     if (Math.sqrt(dx * dx + dy * dy + dz * dz) > PVP4_SHOT_MAX_RANGE) return;
 
-    const headshot = data.headshot === true;
+    // Server decides the zone. The client only proposes it: the hit
+    // height is re-measured against the victim's last relayed feet
+    // position, and AK47 gets its strict headshot line. A forged
+    // "headshot" flag away from the victim's head therefore degrades
+    // to body/leg instead of stealing 395 damage.
     const weaponPath = pvp4WeaponOf(shooter);
-    const damage = pvp4DamageFor(weaponPath, headshot);
+    const zone = pvp4ZoneFor(victim.pos, hitY, data.headshot === true);
+    const headshot = zone === "head";
+    const damage = pvp4DamageFor(weaponPath, zone);
     victimState.hp = Math.max(0, victimState.hp - damage);
     victimState.lastAttacker = shooterId;
 
+    // The damage receipt goes ONLY to the shooter (hitmarker + floating
+    // number). The victim and everyone else learn the resulting HP from
+    // the authoritative match_state broadcast below — one source of HP.
     sendJson(shooter.ws, {
         type: "pvp4_hit_result",
         match_id: room.matchId,
         target_id: targetId,
         target_name: victim.username || "Player",
         damage: damage,
+        hit_zone: zone,
         headshot: headshot,
+        shot_id: shotId,
+        hit_x: to.x,
+        hit_y: to.y,
+        hit_z: to.z,
         killed: victimState.hp <= 0,
         target_hp: victimState.hp
     });
@@ -3940,6 +4003,8 @@ function handleClientMessage(ws, data) {
             }
             const characterId = data.character_id || 1;
             const bundleId = bundleIdOf(data);
+            const weaponWant = String(data.weapon_path || "");
+            const weaponPath = PVP4_KNOWN_WEAPONS.has(weaponWant) ? weaponWant : "res://Weapon/ak47.glb";
             const username = data.username || "Player";
             const playerUid = uid || "";
             const targetSlot = squadTargetSlot(mode, requestedSlot);
@@ -3973,6 +4038,7 @@ function handleClientMessage(ws, data) {
                 teamSize: 1,
                 characterId,
                 bundleId,
+                weaponPath,
                 username,
                 playerUid,
                 queuedAt: Date.now()
@@ -4038,7 +4104,10 @@ function handleClientMessage(ws, data) {
             const room = ws.matchId && matches.get(ws.matchId);
             if (!room || !room.game || room.game.kind !== "pvp4") break;
             const entry = room.entries.find(e => e.ws === ws);
-            if (entry) entry.weaponPath = String(data.weapon_path || "");
+            if (entry) {
+                const want = String(data.weapon_path || "");
+                entry.weaponPath = PVP4_KNOWN_WEAPONS.has(want) ? want : "res://Weapon/ak47.glb";
+            }
             broadcastPvp4State(room, true);
             break;
         }
@@ -4128,6 +4197,33 @@ function handleClientMessage(ws, data) {
             if (!room || !room.game) break;
             const self = room.entries.find(e => e.ws === ws);
             if (!self) break;
+            // Latest lobby equip wins: the ready handshake carries the
+            // character/bundle the client is wearing RIGHT NOW, which
+            // can differ from the queue-time snapshot. Refresh the
+            // roster row before anyone dresses so the match shows the
+            // same outfit as the lobby (PvP4 broadcast below picks it
+            // up immediately; Mummy/Zombie share this path).
+            // Normalise through bindUid: the client can send the float
+            // form ("667336.0") while roster rows key on the integer
+            // form, and refreshIdentity matches rows by exact uid —
+            // a miss left the queue-time outfit frozen on the row, so
+            // remote screens never saw the lobby equip.
+            refreshIdentity(bindUid(ws, data) || uidKey(self.uid), data);
+            {
+                const live = room.entries.find(e => e.ws === ws);
+                if (live) {
+                    const cid = parseInt(data.character_id, 10);
+                    if (!isNaN(cid) && cid > 0) live.characterId = cid;
+                    const bid = parseInt(data.bundle_id, 10);
+                    if (!isNaN(bid) && bid >= -1) live.bundleId = bid;
+                    const nm = String(data.username || "").trim();
+                    if (nm !== "") live.username = nm;
+                    if (room.game.kind === "pvp4") {
+                        const wp = String(data.weapon_path || "");
+                        if (PVP4_KNOWN_WEAPONS.has(wp)) live.weaponPath = wp;
+                    }
+                }
+            }
 
             const g = room.game;
             if (g.phase !== "waiting") {
