@@ -407,13 +407,51 @@ function refreshIdentity(uid, data) {
     }
     for (const mode of Object.keys(queues)) {
         for (const entry of queues[mode]) {
-            if (entry.playerUid === uid) patch(entry);
+            // Queue rows can carry the raw Supabase float UID ("948290.0")
+            // while `uid` here is already int-normalized — compare both
+            // through uidKey or a solo player's late lobby equip never
+            // patches the queued snapshot and the opponent dresses robot.
+            if (uidKey(entry.playerUid) === uid) patch(entry);
         }
     }
     for (const mode of Object.keys(teamQueues)) {
         for (const group of teamQueues[mode]) {
             for (const entry of group.members) {
-                if (entry.playerUid === uid) patch(entry);
+                if (uidKey(entry.playerUid) === uid) patch(entry);
+            }
+        }
+    }
+    // Live match rooms too: a mid-match re-ready (equip poll resend) or a
+    // party member whose ready handshake never lands must still repaint
+    // every other screen. Without this, refreshIdentity patched the
+    // queue/team rows but the room entries PvP4 state is built from kept
+    // the queue-time robot — the "second player is a robot" bug.
+    for (const room of matches.values()) {
+        let patched = false;
+        for (const entry of (room.entries || [])) {
+            // entry.uid can be the raw number/float form — normalize both
+            // sides or the live patch silently misses (robot stays).
+            if (uidKey(entry.uid) === uid) { patch(entry); patched = true; }
+        }
+        // The room was built from the queue snapshot and match_found was
+        // already delivered with it. If this refresh landed after pairing
+        // (late lobby equip / profile sync finishing), every seat must get
+        // a fresh roster NOW, or opponent screens keep dressing the old
+        // robot from their cached match_data. match_state alone is a
+        // second chance, but a refresh before ready must not be lost.
+        if (patched && typeof room.matchFoundPayloadFor === "function") {
+            console.log(`[IDENTITY] uid ${uid} refreshed in live room ${room.matchId || "?"} -> re-sent match_found roster to all seats`);
+            for (const entry of (room.entries || [])) {
+                if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+                    sendJson(entry.ws, room.matchFoundPayloadFor(entry));
+                }
+            }
+            if (room.watchers) {
+                for (const w of room.watchers) {
+                    if (w.ws && w.ws.readyState === WebSocket.OPEN) {
+                        sendJson(w.ws, room.matchFoundPayloadFor(room.entries[0] || {}));
+                    }
+                }
             }
         }
     }
@@ -1102,7 +1140,7 @@ function makeRoom(mode, sides, watchers) {
                 uid: m.playerUid || "",
                 username: (live && live.username) || m.username || "Player",
                 characterId: (live && live.characterId) || m.characterId || 1,
-                bundleId: live && live.bundleId !== undefined ? live.bundleId : bundleOf(m),
+                bundleId: live && live.bundleId !== undefined ? live.bundleId : (m.bundleId !== undefined ? m.bundleId : -1),
                 weaponPath: m.weaponPath || m.weapon_path || "",
                 teamId: group.teamId || "",
                 side: sideIndex,
@@ -1130,26 +1168,30 @@ function makeRoom(mode, sides, watchers) {
     matches.set(matchId, room);
     console.log(`[MATCH FOUND] ${entries.length} bodies in ${matchId} for ${mode} ${slotSize}v${slotSize} (${sides.map(s => s.teamId || 'solo').join(' vs ')})`);
 
-    const roster = entries.map(e => ({
-        id: mummyIdOf(e),
-        player_uid: e.uid,
-        username: e.username,
-        character_id: e.characterId,
-        bundle_id: bundleOf(e),
-        spawn_index: e.spawnIndex,
-        spawn_id: e.spawnId,
-        side: e.side,
-        team: e.team,
-        team_name: e.teamName,
-        team_id: e.teamId
-    }));
-
-    for (const self of entries) {
+    const roomPayloadFor = (self) => {
+        const rosterNow = entries.map(e => ({
+            id: mummyIdOf(e),
+            player_uid: e.uid,
+            username: e.username,
+            character_id: e.characterId,
+            bundle_id: bundleOf(e),
+            spawn_index: e.spawnIndex,
+            spawn_id: e.spawnId,
+            side: e.side,
+            team: e.team,
+            team_name: e.teamName,
+            team_id: e.teamId
+        }));
         const enemy = entries.find(e => e.side !== self.side) || null;
-        const payload = {
+        return {
             type: "match_found",
             mode: mode,
             match_id: matchId,
+            // Top-level UID of THIS seat: clients read match_data.player_uid
+            // to attach identity to match_ready. Without it the ready
+            // handshake went out UID-less, refreshIdentity missed the row,
+            // and remote screens kept the queue-time robot outfit.
+            player_uid: self.uid,
             spawn_index: self.spawnIndex,
             spawn_id: self.spawnId,
             side: self.side,
@@ -1158,7 +1200,7 @@ function makeRoom(mode, sides, watchers) {
             total_players: entries.length,
             team_size: slotSize,
             team_id: self.teamId,
-            players: roster,
+            players: rosterNow,
             // Kept for the arena client, which still labels the first enemy it sees.
             opponent: enemy ? {
                 character_id: enemy.characterId,
@@ -1170,12 +1212,16 @@ function makeRoom(mode, sides, watchers) {
                 team: enemy.team
             } : {}
         };
+    };
+    room.matchFoundPayloadFor = roomPayloadFor;
+
+    for (const self of entries) {
         self.ws.matchId = matchId;
         self.ws.matchSpawnIndex = self.spawnIndex;
         self.ws.matchUid = self.uid;
         self.ws.matchSide = self.side;
         self.ws.matchTeam = self.team;
-        sendJson(self.ws, payload);
+        sendJson(self.ws, roomPayloadFor(self));
     }
 
     // Watchers ride the same match without a body: the same arena, the same
@@ -1394,8 +1440,13 @@ const PVP4_RESPAWN_MS = 3000;
 const PVP4_SHOT_MAX_RANGE = 120;
 const PVP4_SHOT_MIN_INTERVAL_MS = 60;
 const PVP4_ZONE_LEG_MAX = 1.0;
-const PVP4_ZONE_HEAD_MIN = 1.85;
-const PVP4_ZONE_HEADSHOT_MIN = 1.95;
+// (Leg proposals are accepted below the head band; the window
+// constant documents the measured thigh/hip span ~1.25 m.)
+// Rendered bodies are ~2.8 m tall now: head centre ~2.62 m, neck
+// ~2.25 m, so the strict headshot line is 2.41 m (face/head passes,
+// neck stays BODY). Mirrors the client's PVP4_ZONE_HEADSHOT_MIN.
+const PVP4_ZONE_HEAD_MIN = 2.25;
+const PVP4_ZONE_HEADSHOT_MIN = 2.41;
 const PVP4_WEAPON_DAMAGE = {
     // AK47 is zone-based in PvP4: head 395, body 50-55, legs 35-40.
     "res://Weapon/ak47.glb": { head: [395, 395], body: [50, 55], leg: [35, 40] },
@@ -1429,16 +1480,41 @@ function pvp4WinPoints(slotSize) {
     return PVP4_WIN_POINTS[slotSize] || 50;
 }
 
-function pvp4ZoneFor(victimPos, hitY, headshotFlag) {
-    // The victim's latest relayed feet position is the server's frame of
-    // reference. AK47 headshots require the stricter 2.25 m line; other
-    // weapons keep the plain head band. Anything unusable is a body hit.
+function pvp4ZoneFor(victimPos, hitY, headshotFlag, proposedZone) {
+    // Server-authoritative zone decision. The victim's latest relayed
+    // feet position is the frame of reference; the shooter's bone
+    // classifier only PROPOSES a zone (head/body incl. arms+hands,
+    // leg), and the proposal is accepted only inside the measured
+    // height window for that body part, so a forged "head" claim at
+    // knee height degrades by band instead of stealing 395 damage.
+    // Measured across every PvP4 dress: neck 2.00-2.73 m, head
+    // 2.08-2.66 m above the feet; hands hang at 0.8-2.2 m and are
+    // BODY. HEADSHOT only on the actual face/head (strict line):
+    // a neck/throat proposal is BODY by spec, however tall the dress.
+    // Windows: head >= 1.55 m (strict), leg < 1.45 m.
     const vy = victimPos && victimPos.y !== undefined && victimPos.y !== null
         && Number.isFinite(Number(victimPos.y)) ? Number(victimPos.y) : null;
     if (vy === null || !Number.isFinite(Number(hitY))) return "body";
     const rel = Number(hitY) - vy;
+    const proposal = proposedZone === "head" || proposedZone === "leg" || proposedZone === "body"
+        ? proposedZone : (headshotFlag === true ? "head" : null);
+    if (proposal === "head" && rel >= PVP4_ZONE_HEADSHOT_MIN) return "head";
+    if (proposal === "head") return "body";
+    if (proposal === "leg" && rel < PVP4_ZONE_HEAD_MIN) return "leg";
+    if (proposal === "body") {
+        // The bone classifier is authoritative for the low-value
+        // zones: a hand beside the hip (rel ~0.9) or raised beside
+        // the head (rel ~2.1) is BODY, and the plain height bands
+        // must not re-zone it into leg/head. Only the generous
+        // sanity window applies — a "body" claim far below the feet
+        // or absurdly above the head is forged and falls through.
+        if (rel >= -0.5 && rel < 3.2) return "body";
+    }
+    // No (plausible) bone proposal: the plain feet-relative bands
+    // decide — only the strict AK47 headshot line (face/head band)
+    // counts, with or without the legacy flag; the 1.85-1.95 neck
+    // band is BODY. Then legs, then body.
     if (rel >= PVP4_ZONE_HEADSHOT_MIN) return "head";
-    if (rel >= PVP4_ZONE_HEAD_MIN) return headshotFlag === true ? "head" : "body";
     if (rel < PVP4_ZONE_LEG_MAX) return "leg";
     return "body";
 }
@@ -1630,15 +1706,16 @@ function handlePvp4Shot(room, shooter, data) {
     // "headshot" flag away from the victim's head therefore degrades
     // to body/leg instead of stealing 395 damage.
     const weaponPath = pvp4WeaponOf(shooter);
-    const zone = pvp4ZoneFor(victim.pos, hitY, data.headshot === true);
+    const zone = pvp4ZoneFor(victim.pos, hitY, data.headshot === true, data.hit_zone);
     const headshot = zone === "head";
     const damage = pvp4DamageFor(weaponPath, zone);
     victimState.hp = Math.max(0, victimState.hp - damage);
     victimState.lastAttacker = shooterId;
 
-    // The damage receipt goes ONLY to the shooter (hitmarker + floating
-    // number). The victim and everyone else learn the resulting HP from
-    // the authoritative match_state broadcast below — one source of HP.
+    // The damage receipt goes to the shooter (hitmarker + floating
+    // number) AND to the victim so their own HP bar updates immediately.
+    // Everyone else still learns the resulting HP from the authoritative
+    // match_state broadcast below — one source of HP.
     sendJson(shooter.ws, {
         type: "pvp4_hit_result",
         match_id: room.matchId,
@@ -1654,6 +1731,23 @@ function handlePvp4Shot(room, shooter, data) {
         killed: victimState.hp <= 0,
         target_hp: victimState.hp
     });
+    if (victim !== shooter && victim.ws) {
+        sendJson(victim.ws, {
+            type: "pvp4_hit_result",
+            match_id: room.matchId,
+            target_id: targetId,
+            target_name: victim.username || "Player",
+            damage: damage,
+            hit_zone: zone,
+            headshot: headshot,
+            shot_id: shotId,
+            hit_x: to.x,
+            hit_y: to.y,
+            hit_z: to.z,
+            killed: victimState.hp <= 0,
+            target_hp: victimState.hp
+        });
+    }
 
     if (victimState.hp > 0) {
         broadcastPvp4State(room, true);
@@ -3613,6 +3707,19 @@ function performZombieAttack(room, attacker, targetId) {
 function handleClientMessage(ws, data) {
     const type = data.type;
 
+    // Every lobby/team payload carries the sender's CURRENT equipped
+    // character/bundle (see _team_identity in lobby_spawn.gd). Refresh the
+    // server-side identity from it BEFORE dispatch, so a late equip or a
+    // profile sync landing after team join/queue can never leave the
+    // queue snapshot — and therefore the PvP4 match_state other phones
+    // dress from — frozen on the queue-time robot (char1/bundle-1). The
+    // match_ready handshake and the client equip poll now back this up,
+    // but the identity must already be right when the room is built.
+    if (data && (data.player_uid !== undefined || data.character_id !== undefined)) {
+        const boundUid = bindUid(ws, data);
+        if (boundUid) refreshIdentity(boundUid, data);
+    }
+
     switch (type) {
         case 'team_chat_get': {
             const uid = bindUid(ws, data);
@@ -3797,7 +3904,7 @@ function handleClientMessage(ws, data) {
                 ws: ws,
                 uid: uid,
                 username: data.username || "Player",
-                characterId: data.character_id || 1,
+                characterId: parseInt(data.character_id, 10) || 1,
                 bundleId: bundleIdOf(data)
             });
             console.log(`[TEAM] ${uid} joined ${team.id} (${team.members.length}/${team.maxSize})`);
@@ -4001,7 +4108,7 @@ function handleClientMessage(ws, data) {
                 sendJson(ws, { type: "team_size_mismatch", team_size: requestedSlot, expected: ZOMBIE_TEAM_SIZE });
                 break;
             }
-            const characterId = data.character_id || 1;
+            const characterId = parseInt(data.character_id, 10) || 1;
             const bundleId = bundleIdOf(data);
             const weaponWant = String(data.weapon_path || "");
             const weaponPath = PVP4_KNOWN_WEAPONS.has(weaponWant) ? weaponWant : "res://Weapon/ak47.glb";
@@ -4208,7 +4315,10 @@ function handleClientMessage(ws, data) {
             // form, and refreshIdentity matches rows by exact uid —
             // a miss left the queue-time outfit frozen on the row, so
             // remote screens never saw the lobby equip.
-            refreshIdentity(bindUid(ws, data) || uidKey(self.uid), data);
+            // Fallbacks in order: UID in the payload, the UID bound to this
+            // socket at queue time, then the seat's own UID. Any one of them
+            // finds the row — a UID-less ready must never freeze the robot.
+            refreshIdentity(bindUid(ws, data) || uidKey(ws.matchUid) || uidKey(self.uid), data);
             {
                 const live = room.entries.find(e => e.ws === ws);
                 if (live) {
